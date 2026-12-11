@@ -1,7 +1,8 @@
 //! Spawning, waiting for and abandoning external processes on Windows (ARCH.md "psh-os").
 //!
 //! **Spawn.** `CreateProcessW` creates the child suspended, it is assigned to a Job
-//! Object of its own (no breakaway), then resumed: nothing it starts escapes the job.
+//! Object of its own (no breakaway), then resumed: nothing it starts escapes the job
+//! (Microsoft Store PowerShell needs the desktop app policy for that, D039).
 //! Only its three stdio handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), so
 //! concurrent spawns never leak pipe ends into each other. Under
 //! [`Placement::Group`] it leads a console process group of its own, so a ctrl-break
@@ -55,8 +56,9 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use super::file::{Decode, WinFile, pump_pipe};
@@ -353,6 +355,9 @@ pub fn settle(timeout: Duration) -> bool {
 struct Command {
     app: Vec<u16>,
     line: Vec<u16>,
+    /// The program is Microsoft Store PowerShell: it starts with the desktop app policy
+    /// that keeps what it starts in its job ([`Attributes::new`], D039).
+    store_pwsh: bool,
 }
 
 /// The system directory (`C:\Windows\System32`).
@@ -462,7 +467,11 @@ fn command(
     if cmdline::is_batch(&app_str) {
         let line = cmdline::batch_command_line(&app_str, argv.get(1..).unwrap_or_default())?;
         let app = path::wide(OsStr::new(&system_cmd()?))?;
-        return Ok(Command { app, line });
+        return Ok(Command {
+            app,
+            line,
+            store_pwsh: false,
+        });
     }
     if ext != "exe" && ext != "com" && depth == 0 {
         match shebang(program) {
@@ -518,7 +527,20 @@ fn command(
     Ok(Command {
         app: path::wide(program.as_os_str())?,
         line,
+        store_pwsh: is_store_pwsh(program),
     })
+}
+
+/// Microsoft Store PowerShell (MSIX): `pwsh.exe` or `pwsh-preview.exe` in a
+/// `WindowsApps` directory, which is where both the package and its execution alias in
+/// `%LOCALAPPDATA%\Microsoft\WindowsApps` live (D039).
+fn is_store_pwsh(program: &Path) -> bool {
+    let name = program.file_name().and_then(OsStr::to_str);
+    name.is_some_and(|n| {
+        n.eq_ignore_ascii_case("pwsh.exe") || n.eq_ignore_ascii_case("pwsh-preview.exe")
+    }) && program
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("WindowsApps"))
 }
 
 /// `CREATE_UNICODE_ENVIRONMENT` block: `K=V\0...\0`, sorted by name without case as
@@ -576,25 +598,49 @@ fn inheritable(h: RawHandle) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(dup as RawHandle) })
 }
 
-/// A process attribute list holding the handles to inherit.
+/// A process attribute list holding the handles to inherit and, for Store PowerShell, the
+/// desktop app policy.
 struct Attributes {
     buf: Vec<usize>,
+    /// The desktop app policy's value, which must outlive `CreateProcessW` like the list.
+    policy: Box<u32>,
 }
 
+/// `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE`, which windows-sys does
+/// not define.
+const DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE: u32 = 0x2;
+
 impl Attributes {
-    fn with_handles(handles: &[HANDLE]) -> io::Result<Attributes> {
+    /// The attribute list for `CreateProcessW`: `handles` as the only inherited handles
+    /// and, for Microsoft Store PowerShell, `DISABLE_PROCESS_TREE`.
+    ///
+    /// Windows starts the processes a packaged (MSIX) app starts outside the app's package
+    /// environment, and that takes them out of every job the app is in: what Store
+    /// PowerShell starts would escape the external's job, so stopping the command, or psh
+    /// dying, would leave it running. `DISABLE_PROCESS_TREE` keeps them in the package
+    /// environment and so in the job. They then run with PowerShell's package identity;
+    /// PowerShell's manifest turns off file system and registry write virtualization, so
+    /// they see the same files and registry as anywhere else. The policy is inherited by
+    /// all their descendants, so only Store PowerShell gets it (D039). A workaround for
+    /// PowerShell/PowerShell#27565: remove it when MSIX PowerShell keeps its children in
+    /// the caller's jobs.
+    fn new(handles: &[HANDLE], store_pwsh: bool) -> io::Result<Attributes> {
+        let count = if store_pwsh { 2 } else { 1 };
         let mut size = 0usize;
         // SAFETY: a null list with a size pointer is the documented size query.
-        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &raw mut size) };
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), count, 0, &raw mut size) };
         let mut buf = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
         // SAFETY: `buf` holds at least `size` bytes, aligned.
         if unsafe {
-            InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &raw mut size)
+            InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), count, 0, &raw mut size)
         } == 0
         {
             return Err(io::Error::last_os_error());
         }
-        let mut a = Attributes { buf };
+        let mut a = Attributes {
+            buf,
+            policy: Box::new(DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE),
+        };
         // SAFETY: the list is initialized; `handles` outlives CreateProcessW (the caller
         // keeps it alive across the call).
         let ok = unsafe {
@@ -611,6 +657,22 @@ impl Attributes {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
+        if store_pwsh {
+            // Best effort: a Windows without the attribute starts PowerShell as before.
+            // SAFETY: the list is initialized with room for a second attribute; the boxed
+            // value outlives CreateProcessW (it lives as long as `a`).
+            unsafe {
+                UpdateProcThreadAttribute(
+                    a.list(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY as usize,
+                    (&raw const *a.policy).cast(),
+                    std::mem::size_of::<u32>(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+        }
         Ok(a)
     }
 
@@ -621,7 +683,7 @@ impl Attributes {
 
 impl Drop for Attributes {
     fn drop(&mut self) {
-        // SAFETY: initialized in `with_handles` (a failed initialization leaves a list
+        // SAFETY: initialized in `new` (a failed initialization leaves a list
         // that deleting does not touch beyond its buffer).
         unsafe { DeleteProcThreadAttributeList(self.list()) };
     }
@@ -753,7 +815,7 @@ fn create(
             list.push(raw(h));
         }
     }
-    let mut attrs = Attributes::with_handles(&list)?;
+    let mut attrs = Attributes::new(&list, cmd.store_pwsh)?;
     // SAFETY: plain data; zeroed is a valid empty startup info.
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -1037,5 +1099,39 @@ mod tests {
         std::fs::write(&f, "echo hi\n").unwrap();
         assert_eq!(shebang(&f), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn store_powershell_by_its_path() {
+        for (path, store) in [
+            (
+                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh.exe",
+                true,
+            ),
+            (
+                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe",
+                true,
+            ),
+            (
+                r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\pwsh.exe",
+                true,
+            ),
+            (
+                "C:/Users/me/AppData/Local/Microsoft/windowsapps/PWSH.EXE",
+                true,
+            ),
+            (
+                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh-preview.exe",
+                true,
+            ),
+            (r"C:\Program Files\PowerShell\7\pwsh.exe", false),
+            (
+                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\winget.exe",
+                false,
+            ),
+            (r"C:\WindowsApps-copy\pwsh.exe", false),
+        ] {
+            assert_eq!(is_store_pwsh(Path::new(path)), store, "{path}");
+        }
     }
 }

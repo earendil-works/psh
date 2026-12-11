@@ -133,6 +133,12 @@ escape psh's control ([control of execution](goals.md#control-of-execution)):
   object, and only then resumed, so even its first instruction runs inside the job.
   Breaking away from the job is not allowed: everything the program starts, and
   everything those start, stays in it.
+  Programs from the Microsoft Store are the exception Windows makes: what a Store app
+  starts runs outside the app's package environment and with that outside every job.
+  For Microsoft Store PowerShell psh asks Windows to keep its children in the package
+  environment, so they stay in the job like anyone else's. PowerShell does not redirect
+  their writes, so they see the same files and registry. What other Store apps start
+  still escapes.
 - **Killed when psh dies.** The jobs of a run are marked so that Windows ends their
   processes when psh's last handle to them closes. If psh crashes or is killed from
   the task manager, what it started dies with it. Unix has no counterpart to this.

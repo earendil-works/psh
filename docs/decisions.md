@@ -2976,19 +2976,24 @@ operands name (whole, or after `=`) and they are read to their end before the bo
 runs, like stdin. `rg` and the shared walker walk roots that are shell descriptors
 virtually, on the utility's thread.
 
-## D039: Microsoft Store PowerShell starts with `DISABLE_PROCESS_TREE`
+## D039: PowerShell's MSIX packages start with `DISABLE_PROCESS_TREE`
 date: 2026-12-10 · by: pi (PR) · issue: -
 Amends D1074. Windows starts the processes a packaged (MSIX) desktop app starts outside
 the app's package environment, which takes them out of every job the app is in: what
 Store PowerShell started escaped its external's job, so `timeout`, `kill`, Ctrl-C and a
 dying psh left it running (`timeout 3 pwsh -File x.ps1` with `Start-Process ping` in
-x.ps1 kept `ping` alive). When the program is `pwsh.exe` or `pwsh-preview.exe` in a
-`WindowsApps` directory (the package and its execution alias), it is created with
-`PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY` = `DISABLE_PROCESS_TREE`, which keeps its
-children in the package environment and so in the job. They run with PowerShell's
-package identity; its manifest turns off file system and registry write virtualization,
-so they see the same files and registry. The policy is inherited by all their
-descendants, so only Store PowerShell gets it; other packaged apps' children still
-escape. Best effort: a Windows without the attribute starts PowerShell as before. A
-workaround for PowerShell/PowerShell#27565, to be removed when MSIX PowerShell keeps its
-children in the caller's jobs.
+x.ps1 kept `ping` alive). When Windows starts the program as one of PowerShell's MSIX
+packages (families `Microsoft.PowerShell_8wekyb3d8bbwe` and
+`Microsoft.PowerShellPreview_8wekyb3d8bbwe`: the Store's and the `.msixbundle`
+releases), it is created with `PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY` =
+`DISABLE_PROCESS_TREE`, which keeps its children in the package environment and so in
+the job. psh tells from the program, not its name: an App Execution Alias's reparse data
+names the package family it starts, and a file in a package's install folder
+(`WindowsApps\<name>_<version>_<arch>_<resource>_<publisher>`) gives it in the folder
+name. The children run with PowerShell's package identity; its manifest turns off file
+system and registry write virtualization, so they see the same files and registry. The
+policy is inherited by all their descendants, so only PowerShell's packages get it:
+another packaged app may virtualize writes, and its children still escape. Best effort:
+a Windows without the attribute starts the program as before. A workaround for
+PowerShell/PowerShell#27565, to be removed when MSIX PowerShell keeps its children in
+the caller's jobs.

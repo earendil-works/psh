@@ -2,7 +2,7 @@
 //!
 //! **Spawn.** `CreateProcessW` creates the child suspended, it is assigned to a Job
 //! Object of its own (no breakaway), then resumed: nothing it starts escapes the job
-//! (Microsoft Store PowerShell needs the desktop app policy for that, D039).
+//! (PowerShell's MSIX packages need the desktop app policy for that, D039).
 //! Only its three stdio handles are inherited (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), so
 //! concurrent spawns never leak pipe ends into each other. Under
 //! [`Placement::Group`] it leads a console process group of its own, so a ctrl-break
@@ -355,9 +355,9 @@ pub fn settle(timeout: Duration) -> bool {
 struct Command {
     app: Vec<u16>,
     line: Vec<u16>,
-    /// The program is Microsoft Store PowerShell: it starts with the desktop app policy
-    /// that keeps what it starts in its job ([`Attributes::new`], D039).
-    store_pwsh: bool,
+    /// Start it with the desktop app policy that keeps what it starts in its package
+    /// container, and so in its job ([`Attributes::new`], D039).
+    keep_children_in_package: bool,
 }
 
 /// The system directory (`C:\Windows\System32`).
@@ -470,7 +470,7 @@ fn command(
         return Ok(Command {
             app,
             line,
-            store_pwsh: false,
+            keep_children_in_package: false,
         });
     }
     if ext != "exe" && ext != "com" && depth == 0 {
@@ -527,20 +527,104 @@ fn command(
     Ok(Command {
         app: path::wide(program.as_os_str())?,
         line,
-        store_pwsh: is_store_pwsh(program),
+        keep_children_in_package: is_packaged_powershell(program),
     })
 }
 
-/// Microsoft Store PowerShell (MSIX): `pwsh.exe` or `pwsh-preview.exe` in a
-/// `WindowsApps` directory, which is where both the package and its execution alias in
-/// `%LOCALAPPDATA%\Microsoft\WindowsApps` live (D039).
-fn is_store_pwsh(program: &Path) -> bool {
-    let name = program.file_name().and_then(OsStr::to_str);
-    name.is_some_and(|n| {
-        n.eq_ignore_ascii_case("pwsh.exe") || n.eq_ignore_ascii_case("pwsh-preview.exe")
-    }) && program
-        .components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+/// The package families of PowerShell's MSIX packages: the Store's, and the `.msixbundle`
+/// releases, which carry the same publisher.
+const POWERSHELL_PACKAGES: [&str; 2] = [
+    "Microsoft.PowerShell_8wekyb3d8bbwe",
+    "Microsoft.PowerShellPreview_8wekyb3d8bbwe",
+];
+
+/// Whether Windows starts `program` as one of PowerShell's MSIX packages (D039): an App
+/// Execution Alias whose link names one of them (as `%LOCALAPPDATA%\Microsoft\WindowsApps\
+/// pwsh.exe` does), or a file in one of their install folders
+/// (`WindowsApps\Microsoft.PowerShell_<version>_<arch>__8wekyb3d8bbwe\`).
+fn is_packaged_powershell(program: &Path) -> bool {
+    let powershell = |family: &str| {
+        POWERSHELL_PACKAGES
+            .iter()
+            .any(|p| family.eq_ignore_ascii_case(p))
+    };
+    if let Some(family) = alias_package_family(program) {
+        return powershell(&family);
+    }
+    let parts: Vec<_> = program.components().map(|c| c.as_os_str()).collect();
+    parts.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case("WindowsApps")
+            && pair[1]
+                .to_str()
+                .and_then(package_family)
+                .is_some_and(|f| powershell(&f))
+    })
+}
+
+/// The package family of a package's install folder name, `<name>_<version>_<arch>_
+/// <resource id>_<publisher id>`: `<name>_<publisher id>`.
+fn package_family(folder: &str) -> Option<String> {
+    let (name, rest) = folder.split_once('_')?;
+    let (_, publisher) = rest.rsplit_once('_')?;
+    Some(format!("{name}_{publisher}"))
+}
+
+/// The package family an App Execution Alias (`IO_REPARSE_TAG_APPEXECLINK`) starts, read
+/// from its reparse data: a version, then NUL-terminated UTF-16 strings, the package family
+/// first. None for anything that is not such an alias.
+fn alias_package_family(program: &Path) -> Option<String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+
+    let attributes = std::fs::symlink_metadata(program).ok()?.file_attributes();
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return None;
+    }
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(program)
+        .ok()?;
+    let mut buf = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    let mut returned = 0u32;
+    // SAFETY: an open handle and an output buffer valid for its length.
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle() as HANDLE,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let data = buf.get(..returned as usize)?;
+    // REPARSE_DATA_BUFFER: tag, data length, reserved, then the alias's data.
+    let tag = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+    if tag != IO_REPARSE_TAG_APPEXECLINK {
+        return None;
+    }
+    let strings = data.get(12..)?;
+    let units: Vec<u16> = strings
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16(&units).ok()
 }
 
 /// `CREATE_UNICODE_ENVIRONMENT` block: `K=V\0...\0`, sorted by name without case as
@@ -598,8 +682,8 @@ fn inheritable(h: RawHandle) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(dup as RawHandle) })
 }
 
-/// A process attribute list holding the handles to inherit and, for Store PowerShell, the
-/// desktop app policy.
+/// A process attribute list holding the handles to inherit and, for PowerShell's MSIX
+/// packages, the desktop app policy.
 struct Attributes {
     buf: Vec<usize>,
     /// The desktop app policy's value, which must outlive `CreateProcessW` like the list.
@@ -612,20 +696,20 @@ const DESKTOP_APP_BREAKAWAY_DISABLE_PROCESS_TREE: u32 = 0x2;
 
 impl Attributes {
     /// The attribute list for `CreateProcessW`: `handles` as the only inherited handles
-    /// and, for Microsoft Store PowerShell, `DISABLE_PROCESS_TREE`.
+    /// and, with `keep_children_in_package`, `DISABLE_PROCESS_TREE`.
     ///
     /// Windows starts the processes a packaged (MSIX) app starts outside the app's package
-    /// environment, and that takes them out of every job the app is in: what Store
-    /// PowerShell starts would escape the external's job, so stopping the command, or psh
-    /// dying, would leave it running. `DISABLE_PROCESS_TREE` keeps them in the package
-    /// environment and so in the job. They then run with PowerShell's package identity;
-    /// PowerShell's manifest turns off file system and registry write virtualization, so
-    /// they see the same files and registry as anywhere else. The policy is inherited by
-    /// all their descendants, so only Store PowerShell gets it (D039). A workaround for
-    /// PowerShell/PowerShell#27565: remove it when MSIX PowerShell keeps its children in
-    /// the caller's jobs.
-    fn new(handles: &[HANDLE], store_pwsh: bool) -> io::Result<Attributes> {
-        let count = if store_pwsh { 2 } else { 1 };
+    /// environment, and that takes them out of every job the app is in: what such an app
+    /// starts would escape the external's job, so stopping the command, or psh dying, would
+    /// leave it running. `DISABLE_PROCESS_TREE` keeps them in the package environment and
+    /// so in the job. They then run with the app's package identity, and see the files and
+    /// registry the package's write virtualization shows it. The policy is inherited by all
+    /// their descendants, so only PowerShell's packages get it ([`is_packaged_powershell`]):
+    /// their manifest turns write virtualization off, so their children see the same files
+    /// and registry as anywhere else (D039). A workaround for PowerShell/PowerShell#27565:
+    /// remove it when MSIX PowerShell keeps its children in the caller's jobs.
+    fn new(handles: &[HANDLE], keep_children_in_package: bool) -> io::Result<Attributes> {
+        let count = if keep_children_in_package { 2 } else { 1 };
         let mut size = 0usize;
         // SAFETY: a null list with a size pointer is the documented size query.
         unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), count, 0, &raw mut size) };
@@ -657,8 +741,8 @@ impl Attributes {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        if store_pwsh {
-            // Best effort: a Windows without the attribute starts PowerShell as before.
+        if keep_children_in_package {
+            // Best effort: a Windows without the attribute starts the program as before.
             // SAFETY: the list is initialized with room for a second attribute; the boxed
             // value outlives CreateProcessW (it lives as long as `a`).
             unsafe {
@@ -815,7 +899,7 @@ fn create(
             list.push(raw(h));
         }
     }
-    let mut attrs = Attributes::new(&list, cmd.store_pwsh)?;
+    let mut attrs = Attributes::new(&list, cmd.keep_children_in_package)?;
     // SAFETY: plain data; zeroed is a valid empty startup info.
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -1102,36 +1186,73 @@ mod tests {
     }
 
     #[test]
-    fn store_powershell_by_its_path() {
-        for (path, store) in [
-            (
-                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh.exe",
-                true,
-            ),
-            (
-                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe",
-                true,
-            ),
+    fn powershell_packages_by_install_folder() {
+        assert_eq!(
+            package_family("Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe").as_deref(),
+            Some("Microsoft.PowerShell_8wekyb3d8bbwe")
+        );
+        // These paths do not exist, so only the install folder can tell.
+        for (path, powershell) in [
             (
                 r"C:\Program Files\WindowsApps\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\pwsh.exe",
                 true,
             ),
             (
-                "C:/Users/me/AppData/Local/Microsoft/windowsapps/PWSH.EXE",
-                true,
-            ),
-            (
-                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh-preview.exe",
+                "D:/WindowsApps/microsoft.powershellpreview_7.8.0.0_arm64__8wekyb3d8bbwe/pwsh-preview.exe",
                 true,
             ),
             (r"C:\Program Files\PowerShell\7\pwsh.exe", false),
+            // Not an alias and not in an install folder: nothing says it is packaged.
             (
-                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\winget.exe",
+                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh.exe",
                 false,
             ),
-            (r"C:\WindowsApps-copy\pwsh.exe", false),
+            (
+                r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.0.0.0_x64__8wekyb3d8bbwe\winget.exe",
+                false,
+            ),
+            (
+                r"C:\Copies\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\pwsh.exe",
+                false,
+            ),
         ] {
-            assert_eq!(is_store_pwsh(Path::new(path)), store, "{path}");
+            assert_eq!(
+                is_packaged_powershell(Path::new(path)),
+                powershell,
+                "{path}"
+            );
         }
+    }
+
+    // The aliases Windows installs, where the packages are installed.
+    #[test]
+    fn app_execution_aliases_name_their_package() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let aliases = Path::new(&local).join(r"Microsoft\WindowsApps");
+        for (alias, family) in [
+            ("pwsh.exe", "Microsoft.PowerShell_8wekyb3d8bbwe"),
+            ("winget.exe", "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe"),
+        ] {
+            let path = aliases.join(alias);
+            if std::fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
+            assert_eq!(
+                alias_package_family(&path).as_deref(),
+                Some(family),
+                "{alias}"
+            );
+            assert_eq!(
+                is_packaged_powershell(&path),
+                alias == "pwsh.exe",
+                "{alias}"
+            );
+        }
+        assert_eq!(
+            alias_package_family(Path::new(&system_cmd().unwrap())),
+            None
+        );
     }
 }

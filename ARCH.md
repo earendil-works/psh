@@ -369,6 +369,10 @@ From `research/execution-core.md` §5; the pitfalls listed there are requirement
   `CREATE_NO_WINDOW`: nothing flashes. The run's jobs kill their processes when their
   last handle closes, so a dying psh takes them along; detached and disowned externals
   are exempt, and `Leftovers::Keep` clears the flag when the host is dropped.
+  PowerShell's MSIX packages (an App Execution Alias naming one, or a file in one's install
+  folder) are created with `PROC_THREAD_ATTRIBUTE_DESKTOP_APP_POLICY` =
+  `DISABLE_PROCESS_TREE`: Windows otherwise starts what a packaged app starts outside every
+  job (D039).
 - Programs: `.exe`/`.com` directly; `.bat`/`.cmd` through `cmd.exe` with the hardened
   quoting Rust std uses (BatBadBut), refusing line breaks; MSVCRT argv quoting
   otherwise. A file starting with `#!` runs under its interpreter, looked up on the

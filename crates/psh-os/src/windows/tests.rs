@@ -260,6 +260,52 @@ fn released_externals_are_leftovers_killed_with_the_host() {
     assert!(h.leftovers().is_empty());
 }
 
+/// Ends a process psh lost track of, so a failing test leaves nothing running.
+struct EndOnDrop(u32);
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &self.0.to_string()])
+            .output();
+    }
+}
+
+// Windows starts what a Store (MSIX) app starts outside every job of the app, unless the
+// app was created with DISABLE_PROCESS_TREE (D039). Skipped where Store PowerShell is not
+// installed.
+#[test]
+fn what_store_powershell_starts_stays_in_its_job() {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let pwsh = std::path::Path::new(&local).join(r"Microsoft\WindowsApps\pwsh.exe");
+    // The alias is a reparse point that does not open as a file: look at the link itself.
+    if std::fs::symlink_metadata(&pwsh).is_err() {
+        eprintln!("skipped: no Microsoft Store PowerShell");
+        return;
+    }
+    let h = host();
+    let script = "$p = Start-Process -PassThru -WindowStyle Hidden ping -ArgumentList '-n','60','127.0.0.1'; \
+                  [Console]::Out.WriteLine($p.Id); exit 0";
+    let mut spec = cmd("", out_pipe());
+    spec.program = path::engine_path(&pwsh);
+    spec.argv = vec![
+        b"pwsh".to_vec(),
+        b"-NoProfile".to_vec(),
+        b"-NonInteractive".to_vec(),
+        b"-Command".to_vec(),
+        script.as_bytes().to_vec(),
+    ];
+    let (out, st) = output(&h, spec);
+    assert_eq!(st, ExitStatus::Exited(0), "{out}");
+    let ping: u32 = out.trim().parse().expect("ping's process id");
+    let _end = EndOnDrop(ping);
+    // PowerShell has exited; ping keeps its job alive, so stopping the run reaches it.
+    assert_eq!(h.leftovers().len(), 1, "ping {ping} left the job");
+    h.killer().kill_all();
+    no_leftovers(&h);
+}
+
 #[test]
 fn batch_files_get_their_arguments() {
     let h = host();
